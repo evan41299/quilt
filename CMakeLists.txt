@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.20)
+project(quilt CXX)
+
+# Header-only: link quilt::quilt for the include path; define QUILT_IMPLEMENTATION in one .cpp.
+add_library(quilt INTERFACE)
+add_library(quilt::quilt ALIAS quilt)
+target_include_directories(quilt INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(quilt INTERFACE cxx_std_20)
+find_package(Threads REQUIRED)
+target_link_libraries(quilt INTERFACE Threads::Threads)
+
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+    set(warnings -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror)
+    add_executable(quilt_tests tests/quilt_test.cpp)
+    target_link_libraries(quilt_tests PRIVATE quilt)
+    target_compile_options(quilt_tests PRIVATE ${warnings})
+    add_test(NAME quilt_tests COMMAND quilt_tests)
+
+    # The same tests under ThreadSanitizer: any data race fails the run.
+    option(QUILT_TSAN "Also build the tests with -fsanitize=thread" ON)
+    if(QUILT_TSAN AND NOT MSVC)
+        add_executable(quilt_tests_tsan tests/quilt_test.cpp)
+        target_link_libraries(quilt_tests_tsan PRIVATE quilt)
+        target_compile_options(quilt_tests_tsan PRIVATE ${warnings} -fsanitize=thread -g -O1)
+        target_link_options(quilt_tests_tsan PRIVATE -fsanitize=thread)
+        add_test(NAME quilt_tests_tsan COMMAND quilt_tests_tsan)
+        set_tests_properties(quilt_tests_tsan PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:abort_on_error=1")
+    endif()
+endif()

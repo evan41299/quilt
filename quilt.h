@@ -1,8 +1,8 @@
 /*
- * quilt.h - v2.0 - STB-style single-header multithreading scheduler
+ * quilt.h - v2.1 - STB-style single-header multithreading scheduler
  *
  * DAG-driven, priority-aware task scheduler with Vyukov MPMC queues,
- * render thread isolation, double-buffered shared state, job batching,
+ * double-buffered shared state, job batching, task groups, parallel_for,
  * and ECS-compatible parallel dispatch for game engines.
  *
  * USAGE:
@@ -16,12 +16,13 @@
  * OPTIONS (define before including):
  *   #define QUILT_MAX_THREADS      16
  *   #define QUILT_MAX_TASKS        512
- *   #define QUILT_MAX_DEPS         8       // max dependencies per task
- *   #define QUILT_QUEUE_CAP        1024    // MPMC queue capacity (power of 2)
+ *   #define QUILT_MAX_DEPS         8       // max dependencies (and dependents) per task
+ *   #define QUILT_QUEUE_CAP        1024    // MPMC queue capacity (power of 2); overflow spills, never drops
  *   #define QUILT_HISTORY_DEPTH    64
  *   #define QUILT_AMORTIZE_BUDGET  0.8
  *   #define QUILT_STAT_BUFFER_CAP  256     // per-worker stat ring buffer
  *   #define QUILT_RENDER_CMD_CAP   4096    // render command buffer capacity
+ *   #define QUILT_SPIN_COUNT       64      // pops a worker tries before sleeping
  *   #define QUILT_ASSERT(x)        assert(x)
  *   #define QUILT_MALLOC(sz)       malloc(sz)
  *   #define QUILT_FREE(p)          free(p)
@@ -29,23 +30,57 @@
  *
  * QUICK START:
  *   quilt::Scheduler sched;
- *   sched.init(4);
+ *   sched.init();                         // CPU cores - 1 workers; the main thread helps when it waits
  *
  *   auto phys = sched.add_task("Physics", quilt::Priority::HIGH, 120.0,
  *       [](quilt::TaskContext& ctx) { step_physics(ctx.dt); });
- *
  *   auto anim = sched.add_task("Animation", quilt::Priority::NORMAL, 60.0,
  *       [](quilt::TaskContext& ctx) { blend_anims(ctx.dt); });
+ *   sched.add_dependency(anim, phys);     // anim waits for physics (when both run that frame)
  *
- *   sched.add_dependency(anim, phys); // anim waits for physics
- *
- *   quilt::DoubleBuffer<TransformArray> transforms;
  *   while (running) {
- *       sched.tick(target_frame_dt);
- *       transforms.swap();
- *       render();
+ *       sched.tick(target_frame_dt);      // starts this frame's due tasks
+ *       ...                               // main-thread work
+ *       sched.wait_idle();                // or let tasks run across frames (see THREADING MODEL)
  *   }
  *   sched.shutdown();
+ *
+ *   // Fork/join from anywhere (also inside tasks): the waiting thread runs queued jobs meanwhile.
+ *   quilt::TaskGroup group;
+ *   sched.dispatch(quilt::Priority::HIGH, [](quilt::TaskContext&) { ... }, &group);
+ *   sched.wait(group);
+ *
+ *   sched.parallel_for(0, count, 64, [&](uint32_t begin, uint32_t end, quilt::TaskContext&) { ... });
+ *
+ * THREADING MODEL:
+ *   - tick(), the DAG setters/queries and the task setters' *effects* belong to one thread (the
+ *     main thread). add_task, remove_task, set_task_..., add_dependency etc. may be called from any
+ *     thread: they are buffered and applied in order at the next tick().
+ *   - A recurring task never overlaps itself: if it's still running when it comes due again, that
+ *     run is skipped (its time keeps accumulating, so ctx.dt covers the gap).
+ *   - Tasks joined by a dependency never run at the same time: within a frame the dependent waits
+ *     for its dependencies that are due that frame, and neither side starts while the other is
+ *     still running from an earlier frame. (A lower-frequency dependency that isn't due this frame
+ *     doesn't hold its dependent back.)
+ *   - Structural changes (adding/removing tasks, editing dependencies) apply when no task is in
+ *     flight; if tasks are still running, tick() starts nothing new until they finish (one frame).
+ *   - dispatch() and wait() are safe from any thread, including inside tasks.
+ *
+ * CHANGES IN 2.1 (from 2.0):
+ *   - Compiles (2.0 copy-assigned a struct holding std::atomic).
+ *   - Every field shared by tick() and the workers is atomic, or written only while no task can
+ *     read it, or passed to the worker inside the work item; clean under ThreadSanitizer.
+ *   - Dependencies added before the first tick survive; dependencies hold across frames.
+ *   - Full queues spill to an overflow list instead of dropping work (2.0 dropped it, and a
+ *     dropped recurring task stayed "pending" forever).
+ *   - One-shot add_task tasks free their slot after running (2.0 leaked it and, after
+ *     QUILT_MAX_TASKS of them, indexed tasks[UINT32_MAX]). O(1) slot reuse via a free list.
+ *   - Removing a task unlinks its edges; dependency cycles are refused.
+ *   - wait_idle()/wait_priority() count work from submission, not from pop, and help run jobs.
+ *   - Workers sleep on a condition variable when idle (2.0 woke every 100 us).
+ *   - New: TaskGroup + wait() (fork/join that helps), parallel_for, current_thread_index().
+ *   - Auto-priority never demotes CRITICAL or HIGH tasks (they "must/should complete this frame").
+ *   - init() defaults to CPU cores - 1 workers: the calling thread is the other one.
  *
  * LICENSE: MIT / Public Domain - see end of file
  */
@@ -53,11 +88,13 @@
 #ifndef QUILT_H
 #define QUILT_H
 
-#include <cstdint>
-#include <cstddef>
-#include <functional>
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <new>
+#include <type_traits>
 
 // ============================================================================
 // Configuration defaults
@@ -85,6 +122,9 @@
 #endif
 #ifndef QUILT_RENDER_CMD_CAP
 #define QUILT_RENDER_CMD_CAP 4096
+#endif
+#ifndef QUILT_SPIN_COUNT
+#define QUILT_SPIN_COUNT 64
 #endif
 
 #ifndef QUILT_ASSERT
@@ -118,17 +158,17 @@ using TaskID = uint32_t;
 constexpr TaskID INVALID_TASK = UINT32_MAX;
 
 struct TaskContext {
-    double   dt;
-    double   frame_dt;
-    double   budget_remain;
-    uint32_t thread_index;
-    TaskID   id;
-    bool     should_amortize;
+    double   dt;               // seconds since this task last ran (recurring), else the frame budget
+    double   frame_dt;         // the frame budget
+    double   budget_remain;    // seconds left in the frame's budget when this run started
+    uint32_t thread_index;     // 0..thread_count-1 on workers; thread_count on any other thread
+    TaskID   id;               // INVALID_TASK for dispatched jobs
+    bool     should_amortize;  // the frame is mostly spent: do less this run if you can
 };
 
 using TaskFn = std::function<void(TaskContext&)>;
 
-// NOTE: std::function heap-allocates for captures > ~24 bytes.
+// NOTE: std::function heap-allocates for captures > ~16-24 bytes.
 // TODO: replace with a fixed-size type-erased callable (fn ptr + void* ctx)
 //       for zero-allocation hot-path dispatch once profiling confirms this
 //       is a bottleneck.
@@ -146,11 +186,18 @@ struct TaskStats {
 struct TaskDesc {
     const char* name          = nullptr;
     Priority    priority      = Priority::NORMAL;
-    double      frequency_hz  = 0;
+    double      frequency_hz  = 0;      // <= 0: one-shot (runs once, then its slot is freed)
     TaskFn      fn;
     uint32_t    group         = 0;
     TaskID      dependencies[QUILT_MAX_DEPS]{};
     uint32_t    dep_count     = 0;
+};
+
+/// Jobs dispatched into a group; wait() on it returns when all of them have finished.
+/// Reusable once it's been waited on. Must outlive the jobs dispatched into it.
+struct TaskGroup {
+    std::atomic<uint32_t> pending{0};
+    [[nodiscard]] bool done() const noexcept { return pending.load(std::memory_order_acquire) == 0; }
 };
 
 // ============================================================================
@@ -204,12 +251,14 @@ private:
 // ============================================================================
 // Job batch builder (coalesce small work < ~10us into one dispatch)
 // ============================================================================
+struct Scheduler;
+
 struct BatchBuilder {
     void add(TaskFn fn) {
         if (count_ < max_batch) fns_[count_++] = std::move(fn);
     }
 
-    void flush(struct Scheduler& sched, Priority pri = Priority::NORMAL);
+    void flush(Scheduler& sched, Priority pri = Priority::NORMAL, TaskGroup* group = nullptr);
 
     void clear() { count_ = 0; }
     uint32_t size() const { return count_; }
@@ -226,10 +275,12 @@ private:
 struct SchedulerImpl;
 
 struct Scheduler {
+    /// thread_count == 0: CPU cores - 1 (at least 1). Pass 1+ for an exact count.
     void init(uint32_t thread_count = 0);
     void shutdown();
+    [[nodiscard]] bool initialized() const noexcept { return impl_ != nullptr; }
 
-    // --- recurring tasks ---
+    // --- recurring tasks (buffered: applied in order at the next tick) ---
     TaskID add_task(const char* name, Priority pri, double freq_hz, TaskFn fn, uint32_t group = 0);
     TaskID add_task(const TaskDesc& desc);
     void   remove_task(TaskID id);
@@ -237,28 +288,32 @@ struct Scheduler {
     void   set_task_frequency(TaskID id, double freq_hz);
     void   set_task_priority(TaskID id, Priority pri);
 
-    // --- DAG dependencies ---
+    // --- DAG dependencies (buffered) ---
     void add_dependency(TaskID task, TaskID depends_on);
     void remove_dependency(TaskID task, TaskID depends_on);
     void clear_dependencies(TaskID task);
 
-    // --- DAG query (for ImGui node graph visualization) ---
+    // --- DAG query (main thread; reflects changes applied by the last tick) ---
     uint32_t      get_active_task_ids(TaskID* out, uint32_t max) const;
     uint32_t      get_dependency_count(TaskID task) const;
     uint32_t      get_dependent_count(TaskID task) const;
     const TaskID* get_dependencies(TaskID task) const;
     const TaskID* get_dependents(TaskID task) const;
 
-    // --- one-shot dispatch ---
-    void dispatch(Priority pri, TaskFn fn);
+    // --- one-shot dispatch (any thread) ---
+    void dispatch(Priority pri, TaskFn fn, TaskGroup* group = nullptr);
+    /// Blocks until every job in `group` has finished, running queued jobs on this thread meanwhile.
+    void wait(TaskGroup& group);
 
-    // TODO: parallel_for(uint32_t begin, uint32_t end, uint32_t grain,
-    //           Priority pri, std::function<void(uint32_t start, uint32_t end, TaskContext&)> fn);
+    /// Runs fn(begin, end, ctx) over [first, last) in chunks of `grain`, on the workers and the
+    /// calling thread; returns when all chunks are done. Safe to nest and to call from tasks.
+    template <typename F>
+    void parallel_for(uint32_t first, uint32_t last, uint32_t grain, F&& fn, Priority pri = Priority::HIGH);
 
-    // --- frame driver ---
+    // --- frame driver (main thread) ---
     void tick(double frame_dt);
 
-    // --- synchronization ---
+    // --- synchronization (help run jobs while waiting) ---
     void wait_idle();
     void wait_priority(Priority p);
 
@@ -267,6 +322,8 @@ struct Scheduler {
     double      get_frame_utilization() const;
     uint32_t    get_thread_count() const;
     const char* get_task_name(TaskID id) const;
+    /// 0..thread_count-1 on this scheduler's workers, thread_count on any other thread.
+    uint32_t    current_thread_index() const;
 
     // --- tuning ---
     void set_frame_budget(double seconds);
@@ -282,11 +339,37 @@ private:
     SchedulerImpl* impl_;
 };
 
+template <typename F>
+void Scheduler::parallel_for(uint32_t first, uint32_t last, uint32_t grain, F&& fn, Priority pri) {
+    if (last <= first) return;
+    grain = grain ? grain : 1;
+    struct Shared {
+        std::atomic<uint32_t> next{0};
+        uint32_t first, last, grain, chunks;
+        std::remove_reference_t<F>* fn;
+    } s;
+    s.first = first, s.last = last, s.grain = grain, s.chunks = (last - first + grain - 1) / grain, s.fn = &fn;
+    const auto run = [&s](TaskContext& ctx) {
+        for (uint32_t c; (c = s.next.fetch_add(1, std::memory_order_relaxed)) < s.chunks;) {
+            const uint32_t a = s.first + c * s.grain;
+            (*s.fn)(a, a + s.grain < s.last ? a + s.grain : s.last, ctx);
+        }
+    };
+    TaskGroup group;
+    const uint32_t helpers = std::min(s.chunks - 1, impl_ ? get_thread_count() : 0u);
+    for (uint32_t i = 0; i < helpers; ++i) dispatch(pri, run, &group);
+    TaskContext ctx{};
+    ctx.thread_index = impl_ ? current_thread_index() : 0;
+    ctx.id = INVALID_TASK;
+    run(ctx);  // the caller takes chunks too: progress even with every worker busy
+    if (helpers) wait(group);
+}
+
 // ============================================================================
 // ECS INTEGRATION NOTES
 //
 // 1. COMPONENT STORAGE: DoubleBuffer<ComponentArray<T>> for render-read data.
-// 2. ARCHETYPE CHUNKS: independently processable; use parallel_for (TODO).
+// 2. ARCHETYPE CHUNKS: independently processable; use parallel_for.
 // 3. SYSTEM ORDERING: map to DAG via add_dependency().
 // 4. WRITE ISOLATION: each system owns its output components exclusively.
 // 5. EVENT QUEUES: DoubleBuffer<EventQueue> for cross-system messaging.
@@ -303,15 +386,15 @@ private:
 #ifndef QUILT_IMPLEMENTATION_GUARD_
 #define QUILT_IMPLEMENTATION_GUARD_
 
-#include <thread>
-#include <mutex>
-#include <condition_variable>
-#include <algorithm>
-#include <cstring>
-#include <cmath>
 #include <chrono>
-#include <vector>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace quilt {
 namespace detail {
@@ -320,7 +403,7 @@ namespace detail {
 // Vyukov bounded MPMC queue
 //
 // Correct for any number of concurrent producers and consumers.
-// Cap must be power of 2. Lock-free, wait-free for try operations.
+// Cap must be power of 2. Lock-free; try operations never block.
 // ============================================================================
 template <typename T, uint32_t Cap>
 struct MPMCQueue {
@@ -331,7 +414,8 @@ struct MPMCQueue {
             cells_[i].sequence.store(i, std::memory_order_relaxed);
     }
 
-    bool try_push(const T& val) {
+    /// Moves from `val` only on success.
+    bool try_push(T& val) {
         Cell* cell;
         uint64_t pos = enqueue_.load(std::memory_order_relaxed);
         for (;;) {
@@ -347,7 +431,7 @@ struct MPMCQueue {
                 pos = enqueue_.load(std::memory_order_relaxed);
             }
         }
-        cell->data = val;
+        cell->data = std::move(val);
         cell->sequence.store(pos + 1, std::memory_order_release);
         return true;
     }
@@ -369,14 +453,9 @@ struct MPMCQueue {
             }
         }
         out = std::move(cell->data);
+        cell->data = T{}; // release captures now, not when the slot is next overwritten
         cell->sequence.store(pos + Cap, std::memory_order_release);
         return true;
-    }
-
-    bool empty() const {
-        uint64_t e = enqueue_.load(std::memory_order_relaxed);
-        uint64_t d = dequeue_.load(std::memory_order_relaxed);
-        return d >= e;
     }
 
 private:
@@ -397,6 +476,8 @@ struct RollingStats {
     double   samples[QUILT_HISTORY_DEPTH]{};
     uint32_t head  = 0;
     uint32_t count = 0;
+
+    void clear() { head = count = 0; }
 
     void push(double v) {
         samples[head] = v;
@@ -436,7 +517,8 @@ struct RollingStats {
 };
 
 // ============================================================================
-// Per-worker stat entry (lock-free worker → main thread drain)
+// Per-thread stat ring (single producer -> main thread drain). Full: the
+// sample is dropped (stats are best-effort; never overwrite unread entries).
 // ============================================================================
 struct StatEntry {
     TaskID task_id;
@@ -446,11 +528,12 @@ struct StatEntry {
 struct StatRing {
     StatEntry entries[QUILT_STAT_BUFFER_CAP];
     std::atomic<uint32_t> write_pos{0};
-    uint32_t              read_pos = 0;
+    std::atomic<uint32_t> read_pos{0};
 
     void push(TaskID id, double us) {
         uint32_t w = write_pos.load(std::memory_order_relaxed);
         uint32_t next = (w + 1) % QUILT_STAT_BUFFER_CAP;
+        if (next == read_pos.load(std::memory_order_acquire)) return;
         entries[w] = {id, us};
         write_pos.store(next, std::memory_order_release);
     }
@@ -458,17 +541,19 @@ struct StatRing {
     template <typename F>
     void drain(F&& callback) {
         uint32_t w = write_pos.load(std::memory_order_acquire);
-        while (read_pos != w) {
-            callback(entries[read_pos]);
-            read_pos = (read_pos + 1) % QUILT_STAT_BUFFER_CAP;
+        uint32_t r = read_pos.load(std::memory_order_relaxed);
+        while (r != w) {
+            callback(entries[r]);
+            r = (r + 1) % QUILT_STAT_BUFFER_CAP;
         }
+        read_pos.store(r, std::memory_order_release);
     }
 };
 
 // ============================================================================
 // Clock helpers
 // ============================================================================
-using Clock     = std::chrono::high_resolution_clock;
+using Clock     = std::chrono::steady_clock;
 using TimePoint = Clock::time_point;
 
 inline double elapsed_us(TimePoint a, TimePoint b) {
@@ -481,6 +566,9 @@ inline TimePoint now() { return Clock::now(); }
 
 // ============================================================================
 // Internal task representation
+//
+// Main-thread-only: everything except the atomics. Workers read fn and the
+// dependents list, which only change while no task is in flight.
 // ============================================================================
 struct InternalTask {
     char        name[64]{};
@@ -489,48 +577,88 @@ struct InternalTask {
     Priority    base_priority  = Priority::NORMAL;
     double      interval_s     = 0;
     double      accumulator    = 0;
-    double      last_dt        = 0;
     uint32_t    group          = 0;
     TaskID      id             = INVALID_TASK;
     bool        active         = false;
     bool        enabled        = true;
     bool        one_shot       = false;
-    bool        pending        = false;
-    bool        due_this_frame = false;
+    bool        due            = false; // this tick (main thread scratch)
     RollingStats stats;
-    uint64_t    run_count        = 0;
-    uint64_t    amortized_count  = 0;
 
     // --- DAG ---
     TaskID   dependencies[QUILT_MAX_DEPS]{};
     uint32_t dep_count = 0;
     TaskID   dependents[QUILT_MAX_DEPS]{};
     uint32_t dependent_count = 0;
+
+    // --- shared with workers ---
+    std::atomic<bool>     pending{false};        // scheduled or running
+    std::atomic<bool>     finished{false};       // one-shot ran: free the slot
+    std::atomic<uint64_t> scheduled_frame{0};    // the tick that scheduled the current run
     std::atomic<uint32_t> unmet_deps{0};
+    std::atomic<uint64_t> run_count{0};
+    std::atomic<uint64_t> amortized_count{0};
+    double                run_dt = 0;            // written before the run is published
+    Priority              run_priority = Priority::NORMAL;
+
+    void reset() {
+        name[0] = '\0';
+        fn = nullptr;
+        priority = base_priority = run_priority = Priority::NORMAL;
+        interval_s = accumulator = run_dt = 0;
+        group = 0;
+        id = INVALID_TASK;
+        active = one_shot = due = false;
+        enabled = true;
+        stats.clear();
+        dep_count = dependent_count = 0;
+        pending.store(false, std::memory_order_relaxed);
+        finished.store(false, std::memory_order_relaxed);
+        scheduled_frame.store(0, std::memory_order_relaxed);
+        unmet_deps.store(0, std::memory_order_relaxed);
+        run_count.store(0, std::memory_order_relaxed);
+        amortized_count.store(0, std::memory_order_relaxed);
+    }
 };
 
 // ============================================================================
-// Work item for MPMC queues
+// Work item for MPMC queues: everything a worker needs, so it never reads
+// main-thread state that tick() may be changing.
 // ============================================================================
 struct WorkItem {
-    TaskID   task_id  = INVALID_TASK;
-    TaskFn   fn;
-    Priority priority = Priority::NORMAL;
+    TaskID     task_id  = INVALID_TASK;
+    TaskFn     fn;
+    TaskGroup* group    = nullptr;
+    Priority   priority = Priority::NORMAL;
+    uint64_t   frame    = 0;
+    double     dt       = 0;
+    double     frame_budget = 0;
+    double     amortize_thresh = 0;
+    TimePoint  frame_start{};
 };
 
 // ============================================================================
-// Pending task operation (double-buffered add/remove)
+// Buffered task operation (applied in order at tick)
 // ============================================================================
-enum class PendingOp : uint8_t { ADD, REMOVE, SET_ENABLED, SET_FREQ, SET_PRI };
+enum class PendingOp : uint8_t { ADD, REMOVE, SET_ENABLED, SET_FREQ, SET_PRI, ADD_DEP, REMOVE_DEP, CLEAR_DEPS };
 
 struct PendingTaskOp {
     PendingOp op;
     TaskDesc  desc;
-    TaskID    id;
-    bool      bool_val;
-    double    double_val;
-    Priority  pri_val;
+    TaskID    id = INVALID_TASK;
+    TaskID    other = INVALID_TASK;
+    bool      bool_val = false;
+    double    double_val = 0;
+    Priority  pri_val = Priority::NORMAL;
+
+    bool structural() const {
+        return op == PendingOp::ADD || op == PendingOp::REMOVE || op == PendingOp::ADD_DEP ||
+               op == PendingOp::REMOVE_DEP || op == PendingOp::CLEAR_DEPS;
+    }
 };
+
+inline thread_local const void* tls_owner = nullptr; // the scheduler whose worker this thread is
+inline thread_local uint32_t    tls_index = 0;
 
 } // namespace detail
 
@@ -538,57 +666,133 @@ struct PendingTaskOp {
 // SchedulerImpl
 // ============================================================================
 struct SchedulerImpl {
+    static constexpr uint32_t kPri = (uint32_t)Priority::COUNT_;
+
     // --- thread pool ---
     std::thread workers[QUILT_MAX_THREADS];
-    detail::MPMCQueue<detail::WorkItem, QUILT_QUEUE_CAP> queues[(uint8_t)Priority::COUNT_];
-    uint32_t                thread_count = 0;
-    std::atomic<bool>       running{false};
+    detail::MPMCQueue<detail::WorkItem, QUILT_QUEUE_CAP> queues[kPri];
+    std::mutex                  overflow_mutex;
+    std::deque<detail::WorkItem> overflow[kPri];          // when a queue is full
+    std::atomic<uint32_t>       overflow_count[kPri]{};
+    uint32_t                    thread_count = 0;
+    std::atomic<bool>           running{false};
+
+    // --- sleeping / waking ---
     std::mutex              wake_mutex;
     std::condition_variable wake_cv;
-    std::atomic<uint32_t>   active_jobs{0};
-    std::atomic<uint32_t>   priority_active[(uint8_t)Priority::COUNT_]{};
+    std::atomic<int64_t>    queued{0};    // pushed and not yet popped
+    std::atomic<int32_t>    sleepers{0};
+
+    // --- completion tracking (counted from submission) ---
+    std::atomic<uint32_t>   outstanding{0};
+    std::atomic<uint32_t>   outstanding_pri[kPri]{};
+    std::atomic<uint32_t>   graph_in_flight{0};       // scheduled task runs not yet finished
     std::mutex              idle_mutex;
     std::condition_variable idle_cv;
 
-    // --- per-worker stat rings ---
-    detail::StatRing stat_rings[QUILT_MAX_THREADS];
+    // --- per-thread stat rings (the last one is for non-worker threads) ---
+    detail::StatRing stat_rings[QUILT_MAX_THREADS + 1];
+    std::mutex       external_stats_mutex;
 
     // --- task registry ---
     detail::InternalTask tasks[QUILT_MAX_TASKS];
-    uint32_t             next_id = 0;
+    std::vector<TaskID>  free_slots;                  // guarded by pending_mutex
+    uint64_t             frame = 0;
 
-    // --- pending operations ---
-    detail::PendingTaskOp pending_ops[QUILT_MAX_TASKS];
-    std::atomic<uint32_t> pending_count{0};
-    std::mutex            pending_mutex;
+    // --- buffered operations ---
+    std::mutex                          pending_mutex;
+    std::vector<detail::PendingTaskOp>  pending_ops;  // guarded by pending_mutex
+    std::vector<detail::PendingTaskOp>  deferred_ops; // main thread: waiting for no task in flight
 
-    // --- frame state ---
+    // --- frame state (main thread) ---
     double                frame_budget      = 1.0 / 60.0;
     double                amortize_thresh   = QUILT_AMORTIZE_BUDGET;
-    detail::TimePoint     frame_start;
     double                frame_utilization = 0.0;
+    bool                  auto_priority     = true;
 
-    // --- feature flags ---
-    bool auto_priority = true;
+    SchedulerImpl() {
+        free_slots.reserve(QUILT_MAX_TASKS);
+        for (uint32_t i = QUILT_MAX_TASKS; i-- > 0;) free_slots.push_back(i);
+    }
+
+    uint32_t thread_index() const {
+        return detail::tls_owner == this ? detail::tls_index : thread_count;
+    }
+
+    // ========================================================================
+    // Queueing
+    // ========================================================================
+    void push(detail::WorkItem&& item) {
+        const uint32_t p = (uint32_t)item.priority;
+        outstanding.fetch_add(1, std::memory_order_relaxed);
+        outstanding_pri[p].fetch_add(1, std::memory_order_relaxed);
+        queued.fetch_add(1, std::memory_order_seq_cst);
+        if (!queues[p].try_push(item)) {
+            std::lock_guard<std::mutex> lk(overflow_mutex);
+            overflow[p].push_back(std::move(item));
+            overflow_count[p].fetch_add(1, std::memory_order_release);
+        }
+        wake_one();
+    }
+
+    void wake_one() {
+        // Paired with the worker's sleepers++ then queued check (both seq_cst): either it sees
+        // the new work, or we see it sleeping and take the lock so the notify can't slip past.
+        if (sleepers.load(std::memory_order_seq_cst) > 0) {
+            { std::lock_guard<std::mutex> lk(wake_mutex); }
+            wake_cv.notify_one();
+        }
+    }
+
+    bool pop(detail::WorkItem& out) {
+        for (uint32_t p = 0; p < kPri; ++p) {
+            if (queues[p].try_pop(out)) {
+                queued.fetch_sub(1, std::memory_order_relaxed);
+                return true;
+            }
+            if (overflow_count[p].load(std::memory_order_acquire) > 0) {
+                std::lock_guard<std::mutex> lk(overflow_mutex);
+                if (!overflow[p].empty()) {
+                    out = std::move(overflow[p].front());
+                    overflow[p].pop_front();
+                    overflow_count[p].fetch_sub(1, std::memory_order_relaxed);
+                    queued.fetch_sub(1, std::memory_order_relaxed);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Runs one queued job on the calling thread, if there is one.
+    bool help_one() {
+        detail::WorkItem item;
+        if (!pop(item)) return false;
+        execute_item(item, thread_index());
+        return true;
+    }
 
     // ========================================================================
     // Worker loop
     // ========================================================================
     void worker_fn(uint32_t idx) {
-        while (running.load(std::memory_order_relaxed)) {
+        detail::tls_owner = this;
+        detail::tls_index = idx;
+        while (running.load(std::memory_order_acquire)) {
             detail::WorkItem item;
             bool got = false;
-
-            for (uint8_t p = 0; p < (uint8_t)Priority::COUNT_; ++p) {
-                if (queues[p].try_pop(item)) { got = true; break; }
-            }
-
+            for (int spin = 0; spin < QUILT_SPIN_COUNT && !(got = pop(item)); ++spin)
+                if (spin > QUILT_SPIN_COUNT / 2) std::this_thread::yield();
             if (got) {
                 execute_item(item, idx);
-            } else {
-                std::unique_lock<std::mutex> lk(wake_mutex);
-                wake_cv.wait_for(lk, std::chrono::microseconds(100));
+                continue;
             }
+            std::unique_lock<std::mutex> lk(wake_mutex);
+            sleepers.fetch_add(1, std::memory_order_seq_cst);
+            wake_cv.wait(lk, [this] {
+                return queued.load(std::memory_order_seq_cst) > 0 || !running.load(std::memory_order_acquire);
+            });
+            sleepers.fetch_sub(1, std::memory_order_relaxed);
         }
     }
 
@@ -596,106 +800,114 @@ struct SchedulerImpl {
     // Execute a single work item
     // ========================================================================
     void execute_item(detail::WorkItem& item, uint32_t thread_idx) {
-        active_jobs.fetch_add(1, std::memory_order_relaxed);
-
-        uint8_t pi = (uint8_t)item.priority;
-        priority_active[pi].fetch_add(1, std::memory_order_relaxed);
-
-        double budget_remain = frame_budget -
-            detail::elapsed_s(frame_start, detail::now());
+        const uint32_t pi = (uint32_t)item.priority;
+        detail::InternalTask* t = item.task_id != INVALID_TASK ? &tasks[item.task_id] : nullptr;
 
         TaskContext ctx{};
-        ctx.frame_dt      = frame_budget;
-        ctx.budget_remain = budget_remain;
+        ctx.frame_dt      = item.frame_budget;
+        ctx.budget_remain = item.frame_budget - detail::elapsed_s(item.frame_start, detail::now());
         ctx.thread_index  = thread_idx;
         ctx.id            = item.task_id;
+        ctx.dt            = t ? item.dt : item.frame_budget;
+        ctx.should_amortize = t && ctx.budget_remain < item.frame_budget * (1.0 - item.amortize_thresh);
 
-        detail::InternalTask* t = nullptr;
-        if (item.task_id != INVALID_TASK) {
-            t = &tasks[item.task_id];
-            ctx.dt = t->last_dt > 0 ? t->last_dt : t->interval_s;
-            ctx.should_amortize = (budget_remain < frame_budget * (1.0 - amortize_thresh));
-        } else {
-            ctx.dt = frame_budget;
-            ctx.should_amortize = false;
-        }
-
-        auto start = detail::now();
-
+        const auto start = detail::now();
         if (item.fn)         item.fn(ctx);
         else if (t && t->fn) t->fn(ctx);
-
-        double elapsed = detail::elapsed_us(start, detail::now());
+        const double elapsed = detail::elapsed_us(start, detail::now());
+        item.fn = nullptr; // drop captures before signalling completion
 
         if (t) {
-            stat_rings[thread_idx].push(item.task_id, elapsed);
-            t->run_count++;
-            if (ctx.should_amortize) t->amortized_count++;
-            t->pending = false;
-        }
+            if (thread_idx < thread_count) {
+                stat_rings[thread_idx].push(item.task_id, elapsed);
+            } else {
+                std::lock_guard<std::mutex> lk(external_stats_mutex);
+                stat_rings[thread_count].push(item.task_id, elapsed);
+            }
+            t->run_count.fetch_add(1, std::memory_order_relaxed);
+            if (ctx.should_amortize) t->amortized_count.fetch_add(1, std::memory_order_relaxed);
 
-        // --- DAG: propagate completion to dependents ---
-        if (t) {
+            // --- DAG: release dependents scheduled in the same tick (the dependents list only
+            //     changes while nothing is in flight, so reading it here is safe) ---
             for (uint32_t i = 0; i < t->dependent_count; ++i) {
-                TaskID dep_id = t->dependents[i];
-                auto& dep = tasks[dep_id];
-                if (!dep.active || !dep.due_this_frame) continue;
-                uint32_t prev = dep.unmet_deps.fetch_sub(1, std::memory_order_acq_rel);
-                if (prev == 1) {
+                auto& dep = tasks[t->dependents[i]];
+                if (dep.scheduled_frame.load(std::memory_order_acquire) != item.frame) continue;
+                if (dep.unmet_deps.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     detail::WorkItem wi;
-                    wi.task_id  = dep_id;
-                    wi.priority = dep.priority;
-                    dep.pending = true;
-                    queues[(uint8_t)dep.priority].try_push(wi);
-                    wake_cv.notify_all();
+                    wi.task_id      = dep.id;
+                    wi.priority     = dep.run_priority;
+                    wi.frame        = item.frame;
+                    wi.dt           = dep.run_dt;
+                    wi.frame_budget = item.frame_budget;
+                    wi.amortize_thresh = item.amortize_thresh;
+                    wi.frame_start  = item.frame_start;
+                    push(std::move(wi));
                 }
             }
+            if (t->one_shot) t->finished.store(true, std::memory_order_release);
+            t->pending.store(false, std::memory_order_release);
+            graph_in_flight.fetch_sub(1, std::memory_order_acq_rel);
         }
+        if (item.group) item.group->pending.fetch_sub(1, std::memory_order_acq_rel);
 
-        priority_active[pi].fetch_sub(1, std::memory_order_relaxed);
-        uint32_t prev = active_jobs.fetch_sub(1, std::memory_order_relaxed);
-        if (prev == 1) {
+        outstanding_pri[pi].fetch_sub(1, std::memory_order_acq_rel);
+        if (outstanding.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             std::lock_guard<std::mutex> lk(idle_mutex);
             idle_cv.notify_all();
         }
     }
 
     // ========================================================================
-    // Apply pending operations (called at start of tick)
+    // Structural operations (main thread, nothing in flight)
     // ========================================================================
-    void apply_pending_ops() {
-        uint32_t n = pending_count.exchange(0, std::memory_order_acquire);
-        for (uint32_t i = 0; i < n; ++i) {
-            auto& op = pending_ops[i];
-            switch (op.op) {
-                case detail::PendingOp::ADD:
-                    alloc_task_internal(op.desc, op.id);
-                    break;
-                case detail::PendingOp::REMOVE:
-                    tasks[op.id].active = false;
-                    break;
-                case detail::PendingOp::SET_ENABLED:
-                    tasks[op.id].enabled = op.bool_val;
-                    break;
-                case detail::PendingOp::SET_FREQ:
-                    tasks[op.id].interval_s = op.double_val > 0 ? 1.0 / op.double_val : 0;
-                    break;
-                case detail::PendingOp::SET_PRI: {
-                    auto& t = tasks[op.id];
-                    t.priority = op.pri_val;
-                    t.base_priority = op.pri_val;
-                    break;
-                }
-            }
-        }
+    bool reaches(TaskID from, TaskID to) const { // is `to` among `from`'s dependencies, transitively?
+        if (from == to) return true;
+        const auto& t = tasks[from];
+        for (uint32_t i = 0; i < t.dep_count; ++i)
+            if (reaches(t.dependencies[i], to)) return true;
+        return false;
     }
 
-    // ========================================================================
-    // Internal task allocation (main thread only, via apply_pending_ops)
-    // ========================================================================
-    void alloc_task_internal(const TaskDesc& desc, TaskID slot) {
+    void link(TaskID task, TaskID parent) {
+        auto& t = tasks[task];
+        auto& p = tasks[parent];
+        if (task >= QUILT_MAX_TASKS || parent >= QUILT_MAX_TASKS || !t.active || !p.active) return;
+        for (uint32_t i = 0; i < t.dep_count; ++i)
+            if (t.dependencies[i] == parent) return;
+        if (reaches(parent, task)) {
+            QUILT_LOG("[quilt] refused dependency '%s' -> '%s': it would make a cycle\n", t.name, p.name);
+            return;
+        }
+        if (t.dep_count >= QUILT_MAX_DEPS || p.dependent_count >= QUILT_MAX_DEPS) {
+            QUILT_ASSERT(false && "QUILT_MAX_DEPS reached");
+            return;
+        }
+        t.dependencies[t.dep_count++] = parent;
+        p.dependents[p.dependent_count++] = task;
+    }
+
+    void unlink(TaskID task, TaskID parent) {
+        auto& t = tasks[task];
+        auto& p = tasks[parent];
+        for (uint32_t i = 0; i < t.dep_count; ++i)
+            if (t.dependencies[i] == parent) { t.dependencies[i] = t.dependencies[--t.dep_count]; break; }
+        for (uint32_t i = 0; i < p.dependent_count; ++i)
+            if (p.dependents[i] == task) { p.dependents[i] = p.dependents[--p.dependent_count]; break; }
+    }
+
+    void free_task(TaskID id) {
+        auto& t = tasks[id];
+        if (!t.active) return;
+        while (t.dep_count) unlink(id, t.dependencies[0]);
+        while (t.dependent_count) unlink(t.dependents[0], id);
+        t.reset();
+        std::lock_guard<std::mutex> lk(pending_mutex);
+        free_slots.push_back(id);
+    }
+
+    void alloc_task(const TaskDesc& desc, TaskID slot) {
         auto& t = tasks[slot];
-        t = detail::InternalTask{};
+        t.reset();
         if (desc.name) {
             std::strncpy(t.name, desc.name, sizeof(t.name) - 1);
             t.name[sizeof(t.name) - 1] = '\0';
@@ -708,156 +920,201 @@ struct SchedulerImpl {
         t.id            = slot;
         t.active        = true;
         t.one_shot      = (desc.frequency_hz <= 0);
+        for (uint32_t i = 0; i < desc.dep_count && i < QUILT_MAX_DEPS; ++i) link(slot, desc.dependencies[i]);
+    }
 
-        t.dep_count = desc.dep_count;
-        for (uint32_t i = 0; i < desc.dep_count; ++i) {
-            TaskID dep = desc.dependencies[i];
-            t.dependencies[i] = dep;
-            auto& parent = tasks[dep];
-            QUILT_ASSERT(parent.dependent_count < QUILT_MAX_DEPS);
-            parent.dependents[parent.dependent_count++] = slot;
-        }
-
-        if (t.one_shot) {
-            if (desc.dep_count == 0) {
-                detail::WorkItem wi;
-                wi.task_id  = slot;
-                wi.priority = desc.priority;
-                t.pending   = true;
-                queues[(uint8_t)desc.priority].try_push(wi);
-                wake_cv.notify_all();
-            } else {
-                t.due_this_frame = true;
-                t.unmet_deps.store(desc.dep_count, std::memory_order_relaxed);
-            }
+    void apply(const detail::PendingTaskOp& op) {
+        if (op.id >= QUILT_MAX_TASKS) return;
+        auto& t = tasks[op.id];
+        switch (op.op) {
+            case detail::PendingOp::ADD:         alloc_task(op.desc, op.id); break;
+            case detail::PendingOp::REMOVE:      free_task(op.id); break;
+            case detail::PendingOp::SET_ENABLED: t.enabled = op.bool_val; break;
+            case detail::PendingOp::SET_FREQ:    t.interval_s = op.double_val > 0 ? 1.0 / op.double_val : 0; break;
+            case detail::PendingOp::SET_PRI:     t.priority = t.base_priority = op.pri_val; break;
+            case detail::PendingOp::ADD_DEP:     if (op.other < QUILT_MAX_TASKS) link(op.id, op.other); break;
+            case detail::PendingOp::REMOVE_DEP:  if (op.other < QUILT_MAX_TASKS) unlink(op.id, op.other); break;
+            case detail::PendingOp::CLEAR_DEPS:  while (t.dep_count) unlink(op.id, t.dependencies[0]); break;
         }
     }
 
-    // ========================================================================
-    // Reserve a free task slot
-    // ========================================================================
-    TaskID reserve_slot() {
-        // TODO: maintain a free list for O(1) allocation
-        for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i) {
-            uint32_t idx = (next_id + i) % QUILT_MAX_TASKS;
-            if (!tasks[idx].active) {
-                next_id = idx + 1;
-                return idx;
-            }
+    /// Applies buffered operations in order. Structural ones wait until nothing is in flight; so
+    /// does everything after them (order is kept). Returns true if some are still waiting.
+    bool apply_pending_ops() {
+        {
+            std::lock_guard<std::mutex> lk(pending_mutex);
+            for (auto& op : pending_ops) deferred_ops.push_back(std::move(op));
+            pending_ops.clear();
         }
-        QUILT_ASSERT(false && "QUILT_MAX_TASKS exceeded");
-        return INVALID_TASK;
+        const bool quiet = graph_in_flight.load(std::memory_order_acquire) == 0;
+        size_t i = 0;
+        for (; i < deferred_ops.size(); ++i) {
+            if (deferred_ops[i].structural() && !quiet) break;
+            apply(deferred_ops[i]);
+        }
+        deferred_ops.erase(deferred_ops.begin(), deferred_ops.begin() + (std::ptrdiff_t)i);
+        if (quiet) // finished one-shots give their slots back
+            for (uint32_t s = 0; s < QUILT_MAX_TASKS; ++s)
+                if (tasks[s].active && tasks[s].one_shot && tasks[s].finished.load(std::memory_order_acquire)) free_task(s);
+        return !deferred_ops.empty();
+    }
+
+    TaskID reserve_slot() { // pending_mutex held
+        if (free_slots.empty()) {
+            QUILT_ASSERT(false && "QUILT_MAX_TASKS exceeded");
+            return INVALID_TASK;
+        }
+        TaskID id = free_slots.back();
+        free_slots.pop_back();
+        return id;
+    }
+
+    void enqueue_op(detail::PendingTaskOp&& op) {
+        std::lock_guard<std::mutex> lk(pending_mutex);
+        pending_ops.push_back(std::move(op));
     }
 
     // ========================================================================
-    // Tick — called once per frame from main thread
+    // Tick: called once per frame from the main thread
     // ========================================================================
     void tick(double frame_dt) {
-        frame_start  = detail::now();
+        const auto frame_start = detail::now();
         frame_budget = frame_dt > 0 ? frame_dt : frame_budget;
 
-        // 1. drain per-worker stat rings
-        for (uint32_t w = 0; w < thread_count; ++w) {
+        // 1. drain stat rings
+        for (uint32_t w = 0; w <= thread_count; ++w) {
             stat_rings[w].drain([this](const detail::StatEntry& e) {
-                if (e.task_id < QUILT_MAX_TASKS && tasks[e.task_id].active)
-                    tasks[e.task_id].stats.push(e.elapsed_us);
+                if (e.task_id < QUILT_MAX_TASKS && tasks[e.task_id].active) tasks[e.task_id].stats.push(e.elapsed_us);
             });
         }
 
-        // 2. apply buffered add/remove/modify ops
-        apply_pending_ops();
+        // 2. buffered add/remove/modify; a structural change waiting for in-flight tasks holds new
+        //    scheduling back this frame so it can apply next tick
+        const bool hold = apply_pending_ops();
 
-        // 3. determine which recurring tasks are due
+        // 3. which tasks are due (never one that's still running, or whose dependency is)
         for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i) {
             auto& t = tasks[i];
-            t.due_this_frame = false;
-            if (!t.active || !t.enabled || t.one_shot || t.pending) continue;
-
-            t.accumulator += frame_dt;
-            if (t.interval_s > 0 && t.accumulator < t.interval_s) continue;
-
-            t.last_dt     = t.accumulator;
-            t.accumulator = (t.interval_s > 0) ? std::fmod(t.accumulator, t.interval_s) : 0;
-            t.due_this_frame = true;
-        }
-
-        // 4. compute unmet dep counts
-        for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i) {
-            auto& t = tasks[i];
-            if (!t.due_this_frame) continue;
-
-            uint32_t unmet = 0;
-            for (uint32_t d = 0; d < t.dep_count; ++d) {
-                if (tasks[t.dependencies[d]].due_this_frame)
-                    ++unmet;
+            t.due = false;
+            if (!t.active || !t.enabled) continue;
+            if (t.one_shot) {
+                t.due = !hold && !t.pending.load(std::memory_order_acquire) && !t.finished.load(std::memory_order_acquire) &&
+                        t.run_count.load(std::memory_order_relaxed) == 0;
+                continue;
             }
-            t.unmet_deps.store(unmet, std::memory_order_relaxed);
+            t.accumulator += frame_dt;
+            if (hold || t.pending.load(std::memory_order_acquire)) continue;
+            if (t.interval_s > 0 && t.accumulator < t.interval_s) continue;
+            // Neither side of an edge may still be running from an earlier frame: a dependent reads
+            // what its dependency writes, so the two never overlap in either direction.
+            bool blocked = false;
+            for (uint32_t d = 0; d < t.dep_count && !blocked; ++d)
+                blocked = tasks[t.dependencies[d]].pending.load(std::memory_order_acquire);
+            for (uint32_t d = 0; d < t.dependent_count && !blocked; ++d)
+                blocked = tasks[t.dependents[d]].pending.load(std::memory_order_acquire);
+            if (blocked) continue;
+            t.run_dt      = t.accumulator;
+            t.accumulator = (t.interval_s > 0) ? std::fmod(t.accumulator, t.interval_s) : 0;
+            t.due         = true;
         }
+        // A one-shot's dt is the frame
+        for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i)
+            if (tasks[i].due && tasks[i].one_shot) tasks[i].run_dt = frame_dt;
 
-        // 5. auto-priority demotion
+        // 4. auto-priority: demote heavy deferrable tasks, restore light ones (never CRITICAL/HIGH)
         if (auto_priority) {
             for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i) {
                 auto& t = tasks[i];
-                if (!t.active || !t.due_this_frame || t.stats.count < 4) continue;
-
+                if (!t.due || t.stats.count < 4 || (uint8_t)t.base_priority <= (uint8_t)Priority::HIGH) continue;
                 double duty = (t.stats.avg() * 1e-6) / frame_budget;
                 if (duty > 0.25 && (uint8_t)t.priority < (uint8_t)Priority::LOW) {
                     t.priority = (Priority)((uint8_t)t.priority + 1);
-                    QUILT_LOG("[quilt] auto-demoted '%s' to priority %u\n",
-                              t.name, (uint8_t)t.priority);
+                    QUILT_LOG("[quilt] auto-demoted '%s' to priority %u\n", t.name, (unsigned)(uint8_t)t.priority);
                 } else if (duty < 0.10 && t.priority != t.base_priority) {
                     t.priority = t.base_priority;
                 }
             }
         }
 
-        // 6. enqueue tasks with zero unmet dependencies
+        // 5. schedule: unmet dependency counts, then publish (everything a worker reads is
+        //    written before the first push, which releases it)
+        ++frame;
+        uint32_t scheduled = 0;
         for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i) {
             auto& t = tasks[i];
-            if (!t.due_this_frame || t.pending) continue;
-            if (t.unmet_deps.load(std::memory_order_relaxed) != 0) continue;
-
-            detail::WorkItem wi;
-            wi.task_id  = t.id;
-            wi.priority = t.priority;
-            t.pending   = true;
-            queues[(uint8_t)t.priority].try_push(wi);
+            if (!t.due) continue;
+            uint32_t unmet = 0;
+            for (uint32_t d = 0; d < t.dep_count; ++d)
+                if (tasks[t.dependencies[d]].due) ++unmet;
+            t.run_priority = t.priority;
+            t.unmet_deps.store(unmet, std::memory_order_relaxed);
+            t.pending.store(true, std::memory_order_relaxed);
+            t.scheduled_frame.store(frame, std::memory_order_release);
+            ++scheduled;
         }
-
-        wake_cv.notify_all();
-
-        // 7. compute utilization
-        double total_us = 0;
+        graph_in_flight.fetch_add(scheduled, std::memory_order_acq_rel);
         for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i) {
-            if (tasks[i].active) total_us += tasks[i].stats.avg();
+            auto& t = tasks[i];
+            if (!t.due || t.unmet_deps.load(std::memory_order_relaxed) != 0) continue;
+            detail::WorkItem wi;
+            wi.task_id      = t.id;
+            wi.priority     = t.run_priority;
+            wi.frame        = frame;
+            wi.dt           = t.run_dt;
+            wi.frame_budget = frame_budget;
+            wi.amortize_thresh = amortize_thresh;
+            wi.frame_start  = frame_start;
+            push(std::move(wi));
         }
+
+        // 6. utilization
+        double total_us = 0;
+        for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i)
+            if (tasks[i].active) total_us += tasks[i].stats.avg();
         frame_utilization = (total_us * 1e-6) / frame_budget;
     }
 
     // ========================================================================
-    // Synchronization
+    // Synchronization: help run jobs, then sleep briefly
     // ========================================================================
-    void wait_idle() {
-        for (;;) {
-            bool empty = true;
-            for (uint8_t p = 0; p < (uint8_t)Priority::COUNT_; ++p)
-                if (!queues[p].empty()) { empty = false; break; }
-            if (empty && active_jobs.load(std::memory_order_relaxed) == 0) break;
+    template <typename Done>
+    void wait_until(Done&& done) {
+        while (!done()) {
+            if (help_one()) continue;
             std::unique_lock<std::mutex> lk(idle_mutex);
-            idle_cv.wait_for(lk, std::chrono::microseconds(50));
+            idle_cv.wait_for(lk, std::chrono::microseconds(200), [&] { return done() || queued.load(std::memory_order_acquire) > 0; });
         }
     }
 
+    void wait_idle() { wait_until([this] { return outstanding.load(std::memory_order_acquire) == 0; }); }
+
     void wait_priority(Priority p) {
-        uint8_t pi = (uint8_t)p;
-        while (!queues[pi].empty() ||
-               priority_active[pi].load(std::memory_order_relaxed) > 0)
-        {
-            std::unique_lock<std::mutex> lk(idle_mutex);
-            idle_cv.wait_for(lk, std::chrono::microseconds(50));
+        wait_until([this, p] { return outstanding_pri[(uint32_t)p].load(std::memory_order_acquire) == 0; });
+    }
+
+    void wait_group(TaskGroup& g) {
+        // Spin-help (no sleeping on idle_cv: a group's last job may finish while others remain).
+        uint32_t idle = 0;
+        while (!g.done()) {
+            if (help_one()) { idle = 0; continue; }
+            if (++idle > 64) std::this_thread::yield();
         }
     }
 };
+
+namespace detail {
+// SchedulerImpl holds alignas(64) members: allocate with that alignment through QUILT_MALLOC.
+inline void* aligned_alloc_impl(size_t size, size_t align) {
+    void* raw = QUILT_MALLOC(size + align + sizeof(void*));
+    if (!raw) return nullptr;
+    uintptr_t p = ((uintptr_t)raw + sizeof(void*) + align - 1) & ~(uintptr_t)(align - 1);
+    ((void**)p)[-1] = raw;
+    return (void*)p;
+}
+inline void aligned_free_impl(void* p) {
+    if (p) QUILT_FREE(((void**)p)[-1]);
+}
+} // namespace detail
 
 // ============================================================================
 // Public Scheduler methods
@@ -867,16 +1124,18 @@ Scheduler::~Scheduler() { shutdown(); }
 
 void Scheduler::init(uint32_t thread_count) {
     QUILT_ASSERT(!impl_);
-    impl_ = (SchedulerImpl*)QUILT_MALLOC(sizeof(SchedulerImpl));
-    new (impl_) SchedulerImpl();
+    void* mem = detail::aligned_alloc_impl(sizeof(SchedulerImpl), alignof(SchedulerImpl));
+    QUILT_ASSERT(mem);
+    impl_ = new (mem) SchedulerImpl();
 
-    if (thread_count == 0)
-        thread_count = std::max(2u, std::thread::hardware_concurrency());
+    if (thread_count == 0) {
+        const uint32_t hw = std::thread::hardware_concurrency();
+        thread_count = hw > 1 ? hw - 1 : 1;
+    }
     thread_count = std::min(thread_count, (uint32_t)QUILT_MAX_THREADS);
 
     impl_->thread_count = thread_count;
-    impl_->running.store(true, std::memory_order_relaxed);
-    impl_->frame_start = detail::now();
+    impl_->running.store(true, std::memory_order_release);
 
     for (uint32_t i = 0; i < thread_count; ++i)
         impl_->workers[i] = std::thread(&SchedulerImpl::worker_fn, impl_, i);
@@ -886,12 +1145,16 @@ void Scheduler::init(uint32_t thread_count) {
 
 void Scheduler::shutdown() {
     if (!impl_) return;
-    impl_->running.store(false, std::memory_order_relaxed);
+    impl_->wait_idle(); // finish what was submitted: jobs may reference the caller's stack
+    {
+        std::lock_guard<std::mutex> lk(impl_->wake_mutex);
+        impl_->running.store(false, std::memory_order_release);
+    }
     impl_->wake_cv.notify_all();
     for (uint32_t i = 0; i < impl_->thread_count; ++i)
         if (impl_->workers[i].joinable()) impl_->workers[i].join();
     impl_->~SchedulerImpl();
-    QUILT_FREE(impl_);
+    detail::aligned_free_impl(impl_);
     impl_ = nullptr;
 }
 
@@ -907,112 +1170,77 @@ TaskID Scheduler::add_task(const char* name, Priority pri, double freq_hz,
 TaskID Scheduler::add_task(const TaskDesc& desc) {
     QUILT_ASSERT(impl_);
     std::lock_guard<std::mutex> lk(impl_->pending_mutex);
-    TaskID slot = impl_->reserve_slot();
-
-    uint32_t idx = impl_->pending_count.load(std::memory_order_relaxed);
-    QUILT_ASSERT(idx < QUILT_MAX_TASKS);
-    auto& op = impl_->pending_ops[idx];
+    const TaskID slot = impl_->reserve_slot();
+    if (slot == INVALID_TASK) return INVALID_TASK;
+    detail::PendingTaskOp op;
     op.op   = detail::PendingOp::ADD;
     op.desc = desc;
     op.id   = slot;
-    impl_->pending_count.store(idx + 1, std::memory_order_release);
-
-    impl_->tasks[slot].active = true;
+    impl_->pending_ops.push_back(std::move(op));
     return slot;
 }
 
 void Scheduler::remove_task(TaskID id) {
     QUILT_ASSERT(impl_ && id < QUILT_MAX_TASKS);
-    std::lock_guard<std::mutex> lk(impl_->pending_mutex);
-    uint32_t idx = impl_->pending_count.load(std::memory_order_relaxed);
-    auto& op = impl_->pending_ops[idx];
+    detail::PendingTaskOp op;
     op.op = detail::PendingOp::REMOVE;
     op.id = id;
-    impl_->pending_count.store(idx + 1, std::memory_order_release);
+    impl_->enqueue_op(std::move(op));
 }
 
 void Scheduler::set_task_enabled(TaskID id, bool enabled) {
     QUILT_ASSERT(impl_ && id < QUILT_MAX_TASKS);
-    std::lock_guard<std::mutex> lk(impl_->pending_mutex);
-    uint32_t idx = impl_->pending_count.load(std::memory_order_relaxed);
-    auto& op = impl_->pending_ops[idx];
+    detail::PendingTaskOp op;
     op.op = detail::PendingOp::SET_ENABLED;
     op.id = id;
     op.bool_val = enabled;
-    impl_->pending_count.store(idx + 1, std::memory_order_release);
+    impl_->enqueue_op(std::move(op));
 }
 
 void Scheduler::set_task_frequency(TaskID id, double freq_hz) {
     QUILT_ASSERT(impl_ && id < QUILT_MAX_TASKS);
-    std::lock_guard<std::mutex> lk(impl_->pending_mutex);
-    uint32_t idx = impl_->pending_count.load(std::memory_order_relaxed);
-    auto& op = impl_->pending_ops[idx];
+    detail::PendingTaskOp op;
     op.op = detail::PendingOp::SET_FREQ;
     op.id = id;
     op.double_val = freq_hz;
-    impl_->pending_count.store(idx + 1, std::memory_order_release);
+    impl_->enqueue_op(std::move(op));
 }
 
 void Scheduler::set_task_priority(TaskID id, Priority pri) {
     QUILT_ASSERT(impl_ && id < QUILT_MAX_TASKS);
-    std::lock_guard<std::mutex> lk(impl_->pending_mutex);
-    uint32_t idx = impl_->pending_count.load(std::memory_order_relaxed);
-    auto& op = impl_->pending_ops[idx];
+    detail::PendingTaskOp op;
     op.op = detail::PendingOp::SET_PRI;
     op.id = id;
     op.pri_val = pri;
-    impl_->pending_count.store(idx + 1, std::memory_order_release);
+    impl_->enqueue_op(std::move(op));
 }
 
-// --- DAG dependency management ---
+// --- DAG dependency management (buffered) ---
 
 void Scheduler::add_dependency(TaskID task, TaskID depends_on) {
     QUILT_ASSERT(impl_ && task < QUILT_MAX_TASKS && depends_on < QUILT_MAX_TASKS);
-    auto& t = impl_->tasks[task];
-    auto& parent = impl_->tasks[depends_on];
-
-    for (uint32_t i = 0; i < t.dep_count; ++i)
-        if (t.dependencies[i] == depends_on) return;
-
-    QUILT_ASSERT(t.dep_count < QUILT_MAX_DEPS && "dependency limit reached");
-    QUILT_ASSERT(parent.dependent_count < QUILT_MAX_DEPS && "dependent limit reached");
-
-    t.dependencies[t.dep_count++] = depends_on;
-    parent.dependents[parent.dependent_count++] = task;
+    detail::PendingTaskOp op;
+    op.op = detail::PendingOp::ADD_DEP;
+    op.id = task;
+    op.other = depends_on;
+    impl_->enqueue_op(std::move(op));
 }
 
 void Scheduler::remove_dependency(TaskID task, TaskID depends_on) {
     QUILT_ASSERT(impl_ && task < QUILT_MAX_TASKS && depends_on < QUILT_MAX_TASKS);
-    auto& t = impl_->tasks[task];
-    auto& parent = impl_->tasks[depends_on];
-
-    for (uint32_t i = 0; i < t.dep_count; ++i) {
-        if (t.dependencies[i] == depends_on) {
-            t.dependencies[i] = t.dependencies[--t.dep_count];
-            break;
-        }
-    }
-    for (uint32_t i = 0; i < parent.dependent_count; ++i) {
-        if (parent.dependents[i] == task) {
-            parent.dependents[i] = parent.dependents[--parent.dependent_count];
-            break;
-        }
-    }
+    detail::PendingTaskOp op;
+    op.op = detail::PendingOp::REMOVE_DEP;
+    op.id = task;
+    op.other = depends_on;
+    impl_->enqueue_op(std::move(op));
 }
 
 void Scheduler::clear_dependencies(TaskID task) {
     QUILT_ASSERT(impl_ && task < QUILT_MAX_TASKS);
-    auto& t = impl_->tasks[task];
-    for (uint32_t i = 0; i < t.dep_count; ++i) {
-        auto& parent = impl_->tasks[t.dependencies[i]];
-        for (uint32_t j = 0; j < parent.dependent_count; ++j) {
-            if (parent.dependents[j] == task) {
-                parent.dependents[j] = parent.dependents[--parent.dependent_count];
-                break;
-            }
-        }
-    }
-    t.dep_count = 0;
+    detail::PendingTaskOp op;
+    op.op = detail::PendingOp::CLEAR_DEPS;
+    op.id = task;
+    impl_->enqueue_op(std::move(op));
 }
 
 // --- DAG query ---
@@ -1025,32 +1253,26 @@ uint32_t Scheduler::get_active_task_ids(TaskID* out, uint32_t max) const {
     return n;
 }
 
-uint32_t Scheduler::get_dependency_count(TaskID task) const {
-    return impl_->tasks[task].dep_count;
-}
-
-uint32_t Scheduler::get_dependent_count(TaskID task) const {
-    return impl_->tasks[task].dependent_count;
-}
-
-const TaskID* Scheduler::get_dependencies(TaskID task) const {
-    return impl_->tasks[task].dependencies;
-}
-
-const TaskID* Scheduler::get_dependents(TaskID task) const {
-    return impl_->tasks[task].dependents;
-}
+uint32_t Scheduler::get_dependency_count(TaskID task) const { return impl_->tasks[task].dep_count; }
+uint32_t Scheduler::get_dependent_count(TaskID task) const { return impl_->tasks[task].dependent_count; }
+const TaskID* Scheduler::get_dependencies(TaskID task) const { return impl_->tasks[task].dependencies; }
+const TaskID* Scheduler::get_dependents(TaskID task) const { return impl_->tasks[task].dependents; }
 
 // --- one-shot dispatch ---
 
-void Scheduler::dispatch(Priority pri, TaskFn fn) {
+void Scheduler::dispatch(Priority pri, TaskFn fn, TaskGroup* group) {
     QUILT_ASSERT(impl_);
+    if (group) group->pending.fetch_add(1, std::memory_order_relaxed);
     detail::WorkItem wi;
     wi.fn = std::move(fn);
+    wi.group = group;
     wi.priority = pri;
-    impl_->queues[(uint8_t)pri].try_push(wi);
-    impl_->wake_cv.notify_all();
+    wi.frame_budget = impl_->frame_budget;
+    wi.frame_start = detail::now();
+    impl_->push(std::move(wi));
 }
+
+void Scheduler::wait(TaskGroup& group) { QUILT_ASSERT(impl_); impl_->wait_group(group); }
 
 // --- frame driver ---
 
@@ -1071,48 +1293,33 @@ TaskStats Scheduler::get_stats(TaskID id) const {
         t.stats.avg(), t.stats.max_val(), t.stats.min_val(),
         t.stats.variance(),
         (t.stats.avg() * 1e-6) / impl_->frame_budget,
-        t.run_count, t.amortized_count
+        t.run_count.load(std::memory_order_relaxed), t.amortized_count.load(std::memory_order_relaxed)
     };
 }
 
-double Scheduler::get_frame_utilization() const {
-    return impl_ ? impl_->frame_utilization : 0;
-}
-
-uint32_t Scheduler::get_thread_count() const {
-    return impl_ ? impl_->thread_count : 0;
-}
+double Scheduler::get_frame_utilization() const { return impl_ ? impl_->frame_utilization : 0; }
+uint32_t Scheduler::get_thread_count() const { return impl_ ? impl_->thread_count : 0; }
+uint32_t Scheduler::current_thread_index() const { return impl_ ? impl_->thread_index() : 0; }
 
 const char* Scheduler::get_task_name(TaskID id) const {
     QUILT_ASSERT(impl_ && id < QUILT_MAX_TASKS);
     return impl_->tasks[id].name;
 }
 
-// --- tuning ---
+// --- tuning (main thread) ---
 
-void Scheduler::set_frame_budget(double s) {
-    QUILT_ASSERT(impl_);
-    impl_->frame_budget = s;
-}
-
-void Scheduler::set_amortize_threshold(double f) {
-    QUILT_ASSERT(impl_);
-    impl_->amortize_thresh = f;
-}
-
-void Scheduler::enable_auto_priority(bool e) {
-    QUILT_ASSERT(impl_);
-    impl_->auto_priority = e;
-}
+void Scheduler::set_frame_budget(double s) { QUILT_ASSERT(impl_); impl_->frame_budget = s; }
+void Scheduler::set_amortize_threshold(double f) { QUILT_ASSERT(impl_); impl_->amortize_thresh = f; }
+void Scheduler::enable_auto_priority(bool e) { QUILT_ASSERT(impl_); impl_->auto_priority = e; }
 
 // --- batch builder ---
 
-void BatchBuilder::flush(Scheduler& sched, Priority pri) {
+void BatchBuilder::flush(Scheduler& sched, Priority pri, TaskGroup* group) {
     if (count_ == 0) return;
-    auto batch = std::make_shared<std::vector<TaskFn>>(fns_, fns_ + count_);
+    auto batch = std::make_shared<std::vector<TaskFn>>(std::make_move_iterator(fns_), std::make_move_iterator(fns_ + count_));
     sched.dispatch(pri, [batch](TaskContext& ctx) {
         for (auto& fn : *batch) fn(ctx);
-    });
+    }, group);
     count_ = 0;
 }
 
