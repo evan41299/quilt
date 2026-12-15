@@ -421,7 +421,7 @@ struct MPMCQueue {
         for (;;) {
             cell = &cells_[pos & (Cap - 1)];
             uint64_t seq = cell->sequence.load(std::memory_order_acquire);
-            auto diff = (int64_t)seq - (int64_t)pos;
+            auto diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos);
             if (diff == 0) {
                 if (enqueue_.compare_exchange_weak(pos, pos + 1,
                         std::memory_order_relaxed)) break;
@@ -442,7 +442,7 @@ struct MPMCQueue {
         for (;;) {
             cell = &cells_[pos & (Cap - 1)];
             uint64_t seq = cell->sequence.load(std::memory_order_acquire);
-            auto diff = (int64_t)seq - (int64_t)(pos + 1);
+            auto diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos + 1);
             if (diff == 0) {
                 if (dequeue_.compare_exchange_weak(pos, pos + 1,
                         std::memory_order_relaxed)) break;
@@ -666,7 +666,7 @@ inline thread_local uint32_t    tls_index = 0;
 // SchedulerImpl
 // ============================================================================
 struct SchedulerImpl {
-    static constexpr uint32_t kPri = (uint32_t)Priority::COUNT_;
+    static constexpr uint32_t kPri = static_cast<uint32_t>(Priority::COUNT_);
 
     // --- thread pool ---
     std::thread workers[QUILT_MAX_THREADS];
@@ -723,7 +723,7 @@ struct SchedulerImpl {
     // Queueing
     // ========================================================================
     void push(detail::WorkItem&& item) {
-        const uint32_t p = (uint32_t)item.priority;
+        const uint32_t p = static_cast<uint32_t>(item.priority);
         outstanding.fetch_add(1, std::memory_order_relaxed);
         outstanding_pri[p].fetch_add(1, std::memory_order_relaxed);
         queued.fetch_add(1, std::memory_order_seq_cst);
@@ -800,7 +800,7 @@ struct SchedulerImpl {
     // Execute a single work item
     // ========================================================================
     void execute_item(detail::WorkItem& item, uint32_t thread_idx) {
-        const uint32_t pi = (uint32_t)item.priority;
+        const uint32_t pi = static_cast<uint32_t>(item.priority);
         detail::InternalTask* t = item.task_id != INVALID_TASK ? &tasks[item.task_id] : nullptr;
 
         TaskContext ctx{};
@@ -952,7 +952,7 @@ struct SchedulerImpl {
             if (deferred_ops[i].structural() && !quiet) break;
             apply(deferred_ops[i]);
         }
-        deferred_ops.erase(deferred_ops.begin(), deferred_ops.begin() + (std::ptrdiff_t)i);
+        deferred_ops.erase(deferred_ops.begin(), deferred_ops.begin() + static_cast<std::ptrdiff_t>(i));
         if (quiet) // finished one-shots give their slots back
             for (uint32_t s = 0; s < QUILT_MAX_TASKS; ++s)
                 if (tasks[s].active && tasks[s].one_shot && tasks[s].finished.load(std::memory_order_acquire)) free_task(s);
@@ -1025,11 +1025,11 @@ struct SchedulerImpl {
         if (auto_priority) {
             for (uint32_t i = 0; i < QUILT_MAX_TASKS; ++i) {
                 auto& t = tasks[i];
-                if (!t.due || t.stats.count < 4 || (uint8_t)t.base_priority <= (uint8_t)Priority::HIGH) continue;
+                if (!t.due || t.stats.count < 4 || t.base_priority <= Priority::HIGH) continue;
                 double duty = (t.stats.avg() * 1e-6) / frame_budget;
-                if (duty > 0.25 && (uint8_t)t.priority < (uint8_t)Priority::LOW) {
-                    t.priority = (Priority)((uint8_t)t.priority + 1);
-                    QUILT_LOG("[quilt] auto-demoted '%s' to priority %u\n", t.name, (unsigned)(uint8_t)t.priority);
+                if (duty > 0.25 && t.priority < Priority::LOW) {
+                    t.priority = static_cast<Priority>(static_cast<uint8_t>(t.priority) + 1);
+                    QUILT_LOG("[quilt] auto-demoted '%s' to priority %u\n", t.name, static_cast<unsigned>(t.priority));
                 } else if (duty < 0.10 && t.priority != t.base_priority) {
                     t.priority = t.base_priority;
                 }
@@ -1089,7 +1089,7 @@ struct SchedulerImpl {
     void wait_idle() { wait_until([this] { return outstanding.load(std::memory_order_acquire) == 0; }); }
 
     void wait_priority(Priority p) {
-        wait_until([this, p] { return outstanding_pri[(uint32_t)p].load(std::memory_order_acquire) == 0; });
+        wait_until([this, p] { return outstanding_pri[static_cast<uint32_t>(p)].load(std::memory_order_acquire) == 0; });
     }
 
     void wait_group(TaskGroup& g) {
@@ -1107,12 +1107,12 @@ namespace detail {
 inline void* aligned_alloc_impl(size_t size, size_t align) {
     void* raw = QUILT_MALLOC(size + align + sizeof(void*));
     if (!raw) return nullptr;
-    uintptr_t p = ((uintptr_t)raw + sizeof(void*) + align - 1) & ~(uintptr_t)(align - 1);
-    ((void**)p)[-1] = raw;
-    return (void*)p;
+    const uintptr_t p = (reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + align - 1) & ~static_cast<uintptr_t>(align - 1);
+    reinterpret_cast<void**>(p)[-1] = raw;
+    return reinterpret_cast<void*>(p);
 }
 inline void aligned_free_impl(void* p) {
-    if (p) QUILT_FREE(((void**)p)[-1]);
+    if (p) QUILT_FREE(static_cast<void**>(p)[-1]);
 }
 } // namespace detail
 
@@ -1132,7 +1132,7 @@ void Scheduler::init(uint32_t thread_count) {
         const uint32_t hw = std::thread::hardware_concurrency();
         thread_count = hw > 1 ? hw - 1 : 1;
     }
-    thread_count = std::min(thread_count, (uint32_t)QUILT_MAX_THREADS);
+    thread_count = std::min(thread_count, static_cast<uint32_t>(QUILT_MAX_THREADS));
 
     impl_->thread_count = thread_count;
     impl_->running.store(true, std::memory_order_release);

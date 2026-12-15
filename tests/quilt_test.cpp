@@ -262,32 +262,32 @@ void frequencies() {
 void dagStress() {
     quilt::Scheduler s;
     s.init(4);
-    constexpr int N = 24;
+    constexpr size_t N = 24;
     std::atomic<int> running[N]{};
     std::atomic<int> violations{0}, runs{0};
     quilt::TaskID ids[N];
-    std::vector<std::vector<int>> related(N), deps(N);
+    std::vector<std::vector<size_t>> related(N), deps(N);
     std::mt19937 rng(7);
-    for (int i = 0; i < N; ++i)
-        for (int j = 0; j < i; ++j)
+    for (size_t i = 0; i < N; ++i)
+        for (size_t j = 0; j < i; ++j)
             if (rng() % 5 == 0 && deps[i].size() < 3) deps[i].push_back(j), related[i].push_back(j), related[j].push_back(i);
-    for (int i = 0; i < N; ++i) {
+    for (size_t i = 0; i < N; ++i) {
         const int us = 50 + static_cast<int>(rng() % 800);
         ids[i] = s.add_task("T", static_cast<Priority>(rng() % 4), i % 3 == 0 ? 30.0 : 60.0, [&, i, us](TaskContext&) {
             running[i].fetch_add(1);
-            for (int r : related[i])
+            for (size_t r : related[i])
                 if (running[r].load() != 0) ++violations;
             sleepUs(us);
             ++runs;
             running[i].fetch_sub(1);
         });
     }
-    for (int i = 0; i < N; ++i)
-        for (int d : deps[i]) s.add_dependency(ids[i], ids[d]);
+    for (size_t i = 0; i < N; ++i)
+        for (size_t d : deps[i]) s.add_dependency(ids[i], ids[d]);
     for (int f = 0; f < 300; ++f) {
         s.tick(1.0 / 60.0);
         for (int k = 0; k < 20; ++k) s.dispatch(Priority::IDLE, [](TaskContext&) { sleepUs(10); });
-        if (f % 50 == 0) s.set_task_frequency(ids[f % N], 60.0);
+        if (f % 50 == 0) s.set_task_frequency(ids[static_cast<size_t>(f) % N], 60.0);
         sleepUs(1500);
     }
     s.wait_idle();

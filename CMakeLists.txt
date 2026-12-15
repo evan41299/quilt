@@ -11,7 +11,7 @@ target_link_libraries(quilt INTERFACE Threads::Threads)
 
 if(PROJECT_IS_TOP_LEVEL)
     include(CTest)
-    set(warnings -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror)
+    set(warnings -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wold-style-cast -Wnon-virtual-dtor -Woverloaded-virtual -Werror)
     add_executable(quilt_tests tests/quilt_test.cpp)
     target_link_libraries(quilt_tests PRIVATE quilt)
     target_compile_options(quilt_tests PRIVATE ${warnings})
