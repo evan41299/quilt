@@ -22,7 +22,7 @@
  *   #define QUILT_AMORTIZE_BUDGET  0.8
  *   #define QUILT_STAT_BUFFER_CAP  256     // per-worker stat ring buffer
  *   #define QUILT_RENDER_CMD_CAP   4096    // render command buffer capacity
- *   #define QUILT_SPIN_COUNT       64      // pops a worker tries before sleeping
+ *   #define QUILT_SPIN_US          50      // how long an idle worker keeps looking before sleeping
  *   #define QUILT_ASSERT(x)        assert(x)
  *   #define QUILT_MALLOC(sz)       malloc(sz)
  *   #define QUILT_FREE(p)          free(p)
@@ -77,7 +77,8 @@
  *     QUILT_MAX_TASKS of them, indexed tasks[UINT32_MAX]). O(1) slot reuse via a free list.
  *   - Removing a task unlinks its edges; dependency cycles are refused.
  *   - wait_idle()/wait_priority() count work from submission, not from pop, and help run jobs.
- *   - Workers sleep on a condition variable when idle (2.0 woke every 100 us).
+ *   - Workers sleep on a condition variable when idle (2.0 woke every 100 us), after looking for
+ *     work for QUILT_SPIN_US first so bursts of small jobs don't pay a wake-up each.
  *   - New: TaskGroup + wait() (fork/join that helps), parallel_for, current_thread_index().
  *   - Auto-priority never demotes CRITICAL or HIGH tasks (they "must/should complete this frame").
  *   - init() defaults to CPU cores - 1 workers: the calling thread is the other one.
@@ -123,8 +124,8 @@
 #ifndef QUILT_RENDER_CMD_CAP
 #define QUILT_RENDER_CMD_CAP 4096
 #endif
-#ifndef QUILT_SPIN_COUNT
-#define QUILT_SPIN_COUNT 64
+#ifndef QUILT_SPIN_US
+#define QUILT_SPIN_US 50
 #endif
 
 #ifndef QUILT_ASSERT
@@ -779,10 +780,14 @@ struct SchedulerImpl {
         detail::tls_owner = this;
         detail::tls_index = idx;
         while (running.load(std::memory_order_acquire)) {
+            // Fork/join work (a physics step) comes in bursts microseconds apart: keep looking for a
+            // moment before sleeping, since waking a sleeping thread costs tens of microseconds.
             detail::WorkItem item;
-            bool got = false;
-            for (int spin = 0; spin < QUILT_SPIN_COUNT && !(got = pop(item)); ++spin)
-                if (spin > QUILT_SPIN_COUNT / 2) std::this_thread::yield();
+            bool got = pop(item);
+            if (!got) {
+                const auto until = detail::now() + std::chrono::microseconds(QUILT_SPIN_US);
+                while (!(got = pop(item)) && detail::now() < until) std::this_thread::yield();
+            }
             if (got) {
                 execute_item(item, idx);
                 continue;
